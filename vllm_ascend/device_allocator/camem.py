@@ -150,7 +150,7 @@ class CaMemAllocator(CuMemAllocator):
 
     @staticmethod
     def _create_cpu_backup(size_in_bytes: int) -> torch.Tensor:
-        return torch.empty(size_in_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
+        return torch.empty(size_in_bytes, dtype=torch.uint8, device="cpu", pin_memory=os.environ.get("MY_ENV_VLLM_SLEEP_PIN_MEMORY", "1") != "0")
 
     @staticmethod
     def _release_cpu_backup(backup: torch.Tensor) -> None:
