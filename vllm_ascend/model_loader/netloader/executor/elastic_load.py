@@ -41,6 +41,8 @@ def _try_collect_transferable_tensor(
     seen_data_ptrs: set[int],
     collected_tensors: list[tuple[str, torch.Tensor]],
 ) -> None:
+    if name.rsplit(".", 1)[-1] in {"_codes_uva_ptrs", "_scales_uva_ptrs"}:
+        return
     if not _is_transferable_tensor(tensor):
         return
 
