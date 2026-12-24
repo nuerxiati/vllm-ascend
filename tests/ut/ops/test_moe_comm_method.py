@@ -133,6 +133,19 @@ class TestMoECommMethod(TestBase):
         mock_warning_once.assert_called_once()
         self.assertIn("mega_moe_max_tokens", mock_warning_once.call_args.args[0])
 
+    @patch(
+        "vllm_ascend.ops.fused_moe.moe_comm_method.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A5),
+    )
+    def test_a5_megamoe_rejects_mxfp_buffer_for_bf16(self, _profile):
+        comm = self._make_fused_mc2_comm_for_buffer_init()
+        comm.mega_moe_symm_buffer = MagicMock(dispatch_quant_mode=4)
+        inp = MagicMock(hidden_states=torch.zeros(2, 16, dtype=torch.bfloat16))
+        inp.quant.quant_type = QuantType.NONE
+        with self.assertRaisesRegex(ValueError, "cannot share a MegaMoE buffer"):
+            comm._apply_cann_mega_moe(inp, MagicMock())
+        self.assertEqual(comm.mega_moe_symm_buffer.dispatch_quant_mode, 4)
+
     def test_apply_cann_mega_moe_passes_oai_kwargs_when_supported(self):
         captured = {}
 
@@ -231,7 +244,7 @@ class TestMoECommMethod(TestBase):
         ):
             comm = FusedMC2CommImpl(self.moe_config)
 
-        comm.mega_moe_symm_buffer = MagicMock()
+        comm.mega_moe_symm_buffer = MagicMock(dispatch_quant_mode=4)
         comm.token_dispatcher = object.__new__(TokenDispatcherWithMC2)
         comm.token_dispatcher.max_num_tokens_per_rank = 128
         inp = MagicMock()

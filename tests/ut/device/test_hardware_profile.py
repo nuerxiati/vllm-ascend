@@ -114,6 +114,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.CANN_MEGAMOE_MXFP,
             HardwareCapability.ATTN_RES_EXPERT_ADD,
             HardwareCapability.ATTN_RES_EXPERT_ADD_WITH_FINE_GRAINED_TP,
+            HardwareCapability.CANN_MEGAMOE_STACKED_BF16,
             HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
             HardwareCapability.CHUNKED_PREFILL_PHASE_SPLIT,
             HardwareCapability.DEVICE_LENGTH_FLASH_ATTN,

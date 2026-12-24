@@ -120,6 +120,20 @@ profiling, and incompatible routers use native routing.
 For the algorithm, input constraints, and tests, see the
 [expert-pool operator document](https://github.com/vllm-project/vllm-ascend/blob/159767fb7d15bdc21002737c459fe35d1fb4535c/vllm_ascend/ops/triton/docs/deepseek_expert_pool.md).
 
+<span id="enable_fused_mc2"></span>**enable_fused_mc2**
+
+On Ascend 950PR and 950DT, use `--enable-expert-parallel` and
+`--additional-config '{"enable_fused_mc2": 2}'` to run bias-free BF16 routed
+experts with CANN MegaMoE. This requires an MTE topology and a matching CANN
+and `cann_ops_transformer` build with A16W16 support for Ascend 950.
+Keep the default `linear` expert placement. Use a supported SwiGLU or SiTU
+activation and apply routing weights to the expert outputs. Shared experts
+run separately. BF16 MTP drafts continue to use ordinary MoE.
+
+Set `enable_fused_mc2` to `0` for unquantized FP16 targets, older builds,
+layered topologies or mixed BF16 and MXFP routed experts that would share
+a communication buffer.
+
 <span id="runtime_guard"></span>**runtime_guard**
 
 Runtime Guard provides online anomaly detection, structured incident reports, and optional native KV cache dump. See the [Runtime Guard](../feature_guide/runtime_guard.md) for usage and the [runtime_config reference](./runtime_config.md) for JSON fields.
