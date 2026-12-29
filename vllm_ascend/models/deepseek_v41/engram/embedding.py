@@ -13,6 +13,8 @@ storage and lookup; upstream rank selection and hash gathering are reused:
 """
 
 import json
+import os
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -436,7 +438,50 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             self._load_into_storage(model_path, key, chunk_rows)
             return
         error = None
-        if self._shared_group.rank_in_group == 0:
+        # All ranks in the sharing group map the same physical /dev/shm backing for
+        # self.weight. For BF16 tables, have each rank stream a disjoint 1/world_size
+        # row slab directly into shared memory so NFS reads run in parallel and the
+        # physical pages first-touch onto each rank's own NUMA node (rather than all
+        # 183 GiB landing on the leader's single NUMA node).
+        parallel_bf16 = (
+            self.weight.dtype == torch.bfloat16
+            and os.getenv("VLLM_ASCEND_ENGRAM_SHARED_PARALLEL_LOAD", "1") == "1"
+        )
+        if parallel_bf16:
+            ws = self._shared_group.world_size
+            r = self._shared_group.rank_in_group
+            full_start = self.vocab_start_idx
+            span = self.vocab_end_idx - self.vocab_start_idx
+            ckpt_lo = full_start + (span * r) // ws
+            ckpt_hi = full_start + (span * (r + 1)) // ws
+            try:
+                with safe_open(
+                    Path(model_path) / self._checkpoint_index(Path(model_path), key)[key],
+                    framework="pt",
+                    device="cpu",
+                ) as probe:
+                    probe_dtype = probe.get_slice(key).get_dtype()
+                if probe_dtype != "BF16":
+                    raise ValueError(f"{key}: expected BF16 source for BF16 storage, got {probe_dtype}")
+                ok = ckpt_lo >= ckpt_hi or self._load_bf16_rows_pread_parallel(
+                    Path(model_path) / self._checkpoint_index(Path(model_path), key)[key],
+                    key,
+                    ckpt_lo,
+                    ckpt_hi,
+                )
+                if not ok and ckpt_lo < ckpt_hi:
+                    with safe_open(
+                        Path(model_path) / self._checkpoint_index(Path(model_path), key)[key],
+                        framework="pt",
+                        device="cpu",
+                    ) as sf:
+                        src = sf.get_slice(key)
+                        for c in range(ckpt_lo, ckpt_hi, chunk_rows):
+                            e = min(c + chunk_rows, ckpt_hi)
+                            self.weight.data[c - full_start : e - full_start].copy_(src[c:e])
+            except Exception as exc:  # noqa: BLE001 - propagated to every rank
+                error = f"{type(exc).__name__}: {exc}"
+        elif self._shared_group.rank_in_group == 0:
             try:
                 self._load_into_storage(model_path, key, chunk_rows)
             except Exception as exc:  # noqa: BLE001 - propagated to every rank
@@ -490,17 +535,129 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         with host_alloc_spread_ctx():
             return self._load_into_storage_impl(model_path, key, chunk_rows)
 
+    def _load_bf16_rows_pread_parallel(self, shard_path: Path, key: str, ckpt_start: int, ckpt_end: int) -> bool:
+        """Stream checkpoint rows [ckpt_start, ckpt_end) straight into self.weight via parallel preadv.
+
+        Row ``r`` of the checkpoint is stored at ``self.weight[r - self.vocab_start_idx]``.
+        Bypasses single-threaded mmap page faults (~80 MiB/s) and the extra page-cache copy
+        on large (~183 GiB) host tables. Returns False to fall back to safe_open slicing.
+        """
+        import ctypes
+        import json
+        import os
+        import struct
+        from concurrent.futures import ThreadPoolExecutor
+
+        if ckpt_start < self.vocab_start_idx or ckpt_end > self.vocab_end_idx or ckpt_end <= ckpt_start:
+            return False
+        threads = int(os.getenv("VLLM_ASCEND_ENGRAM_LOAD_THREADS", "8"))
+        if threads <= 0 or not self.weight.is_contiguous() or self.weight.stride(-1) != 1:
+            return False
+        row_bytes = self.weight.size(-1) * self.weight.element_size()
+        local_offset_base = ckpt_start - self.vocab_start_idx
+        fd = os.open(str(shard_path), os.O_RDONLY)
+        try:
+            hdr_raw = os.pread(fd, 8, 0)
+            if len(hdr_raw) != 8:
+                return False
+            (hdr_len,) = struct.unpack("<Q", hdr_raw)
+            hdr = json.loads(os.pread(fd, hdr_len, 8).decode("utf-8"))
+            info = hdr.get(key)
+            # self.weight holds only this rank's [start, end) slice of rows.
+            if (
+                not info
+                or info.get("dtype") != "BF16"
+                or not isinstance(info.get("shape"), list)
+                or len(info["shape"]) != 2
+                or info["shape"][-1] != self.weight.size(-1)
+                or ckpt_end > info["shape"][0]
+            ):
+                return False
+            base_off = 8 + hdr_len + int(info["data_offsets"][0])
+            # Concurrency chunk: 64 MiB aligned to rows so 8 ranks x 8 threads can issue
+            # plenty of sequential requests without inflating page cache per rank.
+            chunk_rows = max(1, (64 * 1024 * 1024) // row_bytes)
+            tasks = list(range(ckpt_start, ckpt_end, chunk_rows))
+            weight_ptr = self.weight.data_ptr()
+
+            # /dev/shm physical pages land on the NUMA node of the thread that writes them.
+            # Let each rank's threads run on this process's own CPU affinity so the 1/8
+            # slab owned by each rank first-touches onto that rank's NUMA node.
+            process_cpus: set[int] = set()
+            try:
+                process_cpus = os.sched_getaffinity(0)
+            except OSError:
+                pass
+
+            # Cap concurrency to keep page-cache footprint modest when many engines share a host.
+            max_inflight = min(threads, max(1, (2 * 1024 * 1024 * 1024) // (chunk_rows * row_bytes)))
+            max_inflight = max(1, min(max_inflight, threads))
+
+            def _pread_chunk(chunk_start):
+                if process_cpus:
+                    try:
+                        os.sched_setaffinity(0, process_cpus)
+                    except OSError:
+                        pass
+                stop = min(chunk_start + chunk_rows, ckpt_end)
+                buf = bytearray((stop - chunk_start) * row_bytes)
+                mv = memoryview(buf)
+                view_off = 0
+                file_off = base_off + chunk_start * row_bytes
+                while view_off < len(buf):
+                    n = os.preadv(fd, [mv[view_off:]], file_off + view_off)
+                    if n <= 0:
+                        raise RuntimeError(f"short preadv on {shard_path} at offset {file_off + view_off}")
+                    view_off += n
+                local_row = local_offset_base + (chunk_start - ckpt_start)
+                if local_row < 0 or local_row + (stop - chunk_start) > self.weight.size(0):
+                    raise RuntimeError(
+                        f"row range [{chunk_start}, {stop}) outside weight window "
+                        f"[{self.vocab_start_idx}, {self.vocab_end_idx}) rows={self.weight.size(0)}"
+                    )
+                dst_off = local_row * row_bytes
+                src_arr = (ctypes.c_char * len(buf)).from_buffer(buf)
+                ctypes.memmove(weight_ptr + dst_off, src_arr, len(buf))
+                return len(buf)
+
+            t0 = time.perf_counter()
+            total = 0
+            done = 0
+            with ThreadPoolExecutor(max_workers=max_inflight) as pool:
+                for n_bytes in pool.map(_pread_chunk, tasks):
+                    total += n_bytes
+                    done += 1
+                    if done % 50 == 0 or done == len(tasks):
+                        elapsed = max(1e-3, time.perf_counter() - t0)
+                        logger.info(
+                            "Engram BF16 preadv progress: %d/%d chunks, %.1f/%.1f GiB, %.0f MiB/s",
+                            done,
+                            len(tasks),
+                            total / (1024**3),
+                            (ckpt_end - ckpt_start) * row_bytes / (1024**3),
+                            total / (1024**2) / elapsed,
+                        )
+            return True
+        finally:
+            os.close(fd)
+
     def _load_into_storage_impl(self, model_path, key, chunk_rows) -> None:
         root = Path(model_path)
         scale_key = key.removesuffix(".weight") + ".scale"
         index = self._checkpoint_index(root, key)
         start, end = (self.vocab_start_idx, self.vocab_end_idx)
+        if self.weight.dtype == torch.bfloat16:
+            with safe_open(root / index[key], framework="pt", device="cpu") as probe:
+                probe_dtype = probe.get_slice(key).get_dtype()
+            if probe_dtype != "BF16":
+                raise ValueError(f"{key}: expected BF16 source for BF16 storage")
+            if self._load_bf16_rows_pread_parallel(root / index[key], key, start, end):
+                logger.info("Engram rows [%d, %d) loaded from %s (parallel preadv)", start, end, index[key])
+                return
         with safe_open(root / index[key], framework="pt", device="cpu") as file:
             tensor = file.get_slice(key)
             source_dtype = tensor.get_dtype()
             if self.weight.dtype == torch.bfloat16:
-                if tensor.get_dtype() != "BF16":
-                    raise ValueError(f"{key}: expected BF16 source for BF16 storage")
                 for chunk_start in range(start, end, chunk_rows):
                     stop = min(chunk_start + chunk_rows, end)
                     offset = chunk_start - start
