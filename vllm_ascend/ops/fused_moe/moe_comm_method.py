@@ -15,6 +15,7 @@
 # This file is a part of the vllm-ascend project.
 from __future__ import annotations
 
+import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import cast
@@ -684,6 +685,14 @@ class FusedMC2CommImpl(MoECommMethod):
             **shared_kwargs,
             **activation_kwargs,
         )
+        if not getattr(self, "_megamoe_reported", False):
+            self._megamoe_reported = True
+            audit_dir = os.getenv("MEGAMOE_AUDIT_DIR")
+            if audit_dir:
+                msg = f"CANN MegaMoE returned successfully, input dtype={fused_experts_input.hidden_states.dtype}"
+                logger.warning_once(msg)
+                with open(os.path.join(audit_dir, f"megamoe_{os.getpid()}.log"), "w") as audit:
+                    print(msg, file=audit)
         # NOTE: self.expert_token_nums is only used by the
         # mega_moe path (enable_fused_mc2 == 1) as a
         # pre-allocated in/out buffer. The MegaMoe op returns a fresh

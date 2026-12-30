@@ -128,7 +128,7 @@ def resolve_bounded_replay(vllm_config: VllmConfig, cache_config: CacheConfig | 
         # nothing to warn about. Probed rather than read, so the lane does not
         # have to be named here.
         return False
-    if not vllm_config.use_v2_model_runner:
+    if not getattr(vllm_config, "use_v2_model_runner", True):
         # [1030 rebase] 与 vllm 上游 attention.py 的 V1 分支保持一致：V1 不跳过
         # replayed token 的 paged-KV 写入，开启 bounded replay 会让层 21-39 的
         # KV 与 hidden state 错位，rollout 输出乱码/NaN。上游只在
